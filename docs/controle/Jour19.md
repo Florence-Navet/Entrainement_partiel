@@ -26,11 +26,11 @@ user_badges (user_id, badge_id, unlocked_at)   -- UNIQUE (user_id, badge_id)
 - C. À mettre à jour les images Docker
 - D. À arrêter seulement Redis
 
-> Réponse :
+> Réponse : B
 
 ### Q2. Le README du projet de test dit de faire `docker compose down -v` avant de lancer le socle du partiel. Pourquoi ?
 
-> Réponse :
+> Réponse : pour partir sur une base vide pour éviter que postgré réutilise d'anciennes donnees et d'anciennes tables
 
 ### Q3. (QCU) Tu lances `npm run dev` et tu obtiens `ECONNREFUSED 127.0.0.1:5432`. Que se passe-t-il ?
 
@@ -39,15 +39,15 @@ user_badges (user_id, badge_id, unlocked_at)   -- UNIQUE (user_id, badge_id)
 - C. Le conteneur PostgreSQL ne tourne pas (ou pas sur ce port)
 - D. Redis est arrêté
 
-> Réponse :
+> Réponse : B
 
 Quelle commande relance seulement la base et Redis ?
 
-> Réponse :
+> Réponse : docker compose up -d db redis
 
 ### Q4. Les scripts SQL placés dans `db/init/` créent les tables au démarrage du conteneur PostgreSQL. Tu modifies un de ces scripts, tu relances, et la table n'a pas changé. Pourquoi ? Que fais-tu ?
 
-> Réponse :
+> Réponse : docker compose down -v puis docker compose up -d db redis
 
 ---
 
@@ -67,11 +67,11 @@ const { rows } = await pool.query(
 - C. Le nombre de lignes trouvées
 - D. Une chaîne JSON
 
-> Réponse :
+> Réponse : B
 
 Comment récupères-tu un seul utilisateur, et comment sais-tu qu'il n'existe pas ?
 
-> Réponse :
+> Réponse : pas de ligne trouvé = une tableau vide
 
 ### Q6. Les colonnes sont en snake_case, le contrat d'API en camelCase
 
@@ -81,7 +81,12 @@ Attention : en PostgreSQL, un alias en camelCase a besoin d'une écriture partic
 
 > Réponse :
 ```sql
-
+SELECT id, 
+        email, 
+        first_name as "firstName",
+        created_at as "createdAt"
+FROM USERS
+WHERE id = $1;
 ```
 
 ### Q7. (QCU) Pourquoi `AS "firstName"` et pas `AS firstName` ?
@@ -91,7 +96,7 @@ Attention : en PostgreSQL, un alias en camelCase a besoin d'une écriture partic
 - C. Les guillemets doubles servent à écrire du texte
 - D. C'est obligatoire pour tous les alias
 
-> Réponse :
+> Réponse : B
 
 ### Q8. Insérer et récupérer la ligne créée
 
@@ -99,8 +104,12 @@ Attention : en PostgreSQL, un alias en camelCase a besoin d'une écriture partic
 
 > Réponse :
 ```sql
-
+INSERT INTO actions (user_id, challenge_id, status, action_date, validated_at)
+VALUES ($1, $2, 'validated', CURRENT_DATE, NOW())
+RETURNING id, status, action_date, validated_at;
 ```
+ou 
+RETURNING *
 
 ### Q9. Mettre à jour la progression
 
@@ -110,7 +119,12 @@ Indice : il existe une fonction SQL qui renvoie la plus petite de deux valeurs.
 
 > Réponse :
 ```sql
-
+UPDATE user_goals
+SET progress_percent = LEAST(progress + 10, 100)
+WHERE user_id  = $1
+  AND goal_id = $2
+  and is_active = true
+RETURNING *;
 ```
 
 ### Q10. Attribuer un badge sans doublon
