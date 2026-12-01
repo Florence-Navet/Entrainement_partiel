@@ -104,7 +104,7 @@ WHERE id = $1;
 
 > Réponse :
 ```sql
-INSERT INTO actions (user_id, challenge_id, status, action_date, validated_at)
+INSERT INTO challenge_actions (user_id, challenge_id, status, action_date, validated_at)
 VALUES ($1, $2, 'validated', CURRENT_DATE, NOW())
 RETURNING id, status, action_date, validated_at;
 ```
@@ -120,7 +120,7 @@ Indice : il existe une fonction SQL qui renvoie la plus petite de deux valeurs.
 > Réponse :
 ```sql
 UPDATE user_goals
-SET progress_percent = LEAST(progress + 10, 100)
+SET progress_percent = LEAST(progress_percent + 10, 100)
 WHERE user_id  = $1
   AND goal_id = $2
   and is_active = true
@@ -143,9 +143,15 @@ VALUES ($1, $2, now())
 3. Comment savoir, côté TypeScript, si le badge vient d'être débloqué (pour le mettre dans `newBadges`) ?
 
 > Réponse :
-> 1.
-> 2.
-> 3.
+> 1. Postgré refuse l'insertion et lance une erreur de violation de contrainte unique
+> 2. 
+```sql
+INSERT INTO user_badges (user_id, badge_id, unlocked_at)
+VALUES ($1, $2, now())
+ON CONFLICT (user_id, badge_id) DO NOTHING
+RETURNING user_id AS "user_id", badge_id AS "badge_id", unlocked_at AS "unlockedAt"
+```
+> 3. Je regarde si rows contient une ligne. Si le badge vient d'être ajouté, le RETURNING renvoie 1 ligne. S'il existait déjà, le DO NOTHING ne renvoie aucune ligne
 
 ### Q11. Le journal de bord
 
@@ -153,7 +159,16 @@ VALUES ($1, $2, now())
 
 > Réponse :
 ```sql
-
+SELECT
+  a.id,
+  a.action_date as "actionDate",
+  a.status,
+  c.title as "challengeTitle",
+  c.points
+FROM challenge_actions a
+JOIN challenges c on a.challenge_id = c.id
+WHERE a.user_id = $1
+ORDER BY a.action_date DESC, a.Id DESC;
 ```
 
 ### Q12. Les transactions
@@ -186,9 +201,28 @@ try {
 ```
 
 > Réponse :
-> 1.
-> 2.
-> 3. a =  b =  c =  d =
+> 1. La premiere requete est enregistré mais la progression de la maj est stoppé et les badges non attribuées
+> 2. 
+    un pool contient plusieurs connexions POSTGRESQL. chaque pool.query prend n'importe quelle connxion libre et la rend aussitot.
+    BEGIN, INSERT, et COMMIT peuvent donc partiru sur trois connexions differentes
+> 3. a = await pool.connect();
+    b = await.query("COMMIT");
+    c = await.query("ROLLBACK");*
+    d = client.release() -> rend la connexion au pool ( sans ça la conexion reste reservée pour toujours
+
+```SQL
+const client = await pool.connect();      // a. réserver UNE connexion
+try {
+  await client.query("BEGIN");
+  // requêtes métier avec client.query(...)
+  await client.query("COMMIT");           // b. tout valider
+} catch (error) {
+  await client.query("ROLLBACK");         // c. tout annuler
+  throw error;                            // Express 5 → middleware d'erreurs
+} finally {
+  client.release();                       // d. rendre la connexion au pool
+}
+```
 
 ### Q13. (QCU) `SELECT COUNT(*) AS total FROM challenge_actions` avec `pg`. Que vaut `rows[0].total` en TypeScript ?
 
@@ -197,11 +231,13 @@ try {
 - C. `null`
 - D. Un tableau
 
-> Réponse :
-
+> Réponse : B
 Pourquoi, et comment tu le corriges ?
 
-> Réponse :
+> Réponse : B. 
+1. SELECT COUNT(*)::int AS total FROM challenge_actions;
+ou
+2. const total = Number(rows[0].total);
 
 ---
 
@@ -214,18 +250,27 @@ Pourquoi, et comment tu le corriges ?
 - C. `safeParse` protège contre l'injection SQL
 - D. `parse` ne marche qu'avec des chaînes
 
-> Réponse :
+> Réponse : B
 
 ### Q15. Écris le schéma Zod du corps de `POST /actions` (`challengeId` entier positif) et le type TypeScript qui en découle.
 
 > Réponse :
 ```ts
+import {z} from zod;
+
+const createActionSchema = z.object({
+  challengeId: z.number().int().positive(),
+});
+
+type CreateActionBody = z.infer<typeof createActionSchema>;
+
+
 
 ```
 
 ### Q16. `GET /challenges?goalId=1` : `z.object({ goalId: z.number() })` échoue toujours. Pourquoi ? Que faut-il écrire, sachant que `goalId` est facultatif ?
 
-> Réponse :
+> Réponse : car zod attend un nb et on lui donne une chaine
 
 ---
 
@@ -238,13 +283,19 @@ Pourquoi, et comment tu le corriges ?
 - C. Express 5 transmet l'erreur au middleware de gestion d'erreurs, sans `try/catch` ni `next(err)` obligatoire
 - D. Express renvoie automatiquement `400`
 
-> Réponse :
+> Réponse : c
 
 ### Q18. Comment Express reconnaît-il un middleware de gestion d'erreurs ? Écris sa signature.
 
-> Réponse :
-```ts
+> Réponse : grace au nombre de parametre de sa fonction err, req, res et next
 
+```ts
+import {Request, Response, NextFunction} from "express";
+
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  console.error(err);
+  res.status(500).json({error: "Erreur interne du serveur"});
+})
 ```
 
 ### Q19. Remets dans le bon ordre la chaîne de `POST /actions`
@@ -254,4 +305,8 @@ Pourquoi, et comment tu le corriges ?
 - c. le middleware d'authentification
 - d. la validation Zod du corps
 
-> Réponse :
+> Réponse :aucune idee
+c - authentification : lit JWT/fait la requete
+b - rate limiting : compte les validations user dans Redis avec une clé(pour construire cette clé, il faut connaitre l'user donc après l'auth) Trop de requete 429
+d - validation zod - avant le controleur. verifie si challengeId valide. sinon - 400. Le controleur reçoit alors ses données propres
+a - le controleur : c'est lui qui fait le job : insere en base, maj la progression, donne les badges. appelle après les verif
