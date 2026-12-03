@@ -123,7 +123,7 @@ UPDATE user_goals
 SET progress_percent = LEAST(progress_percent + 10, 100)
 WHERE user_id  = $1
   AND goal_id = $2
-  and is_active = true
+  AND is_active = true
 RETURNING *;
 ```
 
