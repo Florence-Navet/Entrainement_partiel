@@ -79,11 +79,16 @@ FROM user
 WHERE id = S1;
 ```
 
-> Erreurs :
->
+> Erreurs : first_name(nom de colonne) / on ne renvoie pas le password_hash (faille secu) / table users
+>et $1 pas S1
 > Requête corrigée :
 ```sql
-
+SELECT id,
+      email,
+      first_name as "firstName",
+      created_at as "createdAt"
+FROM users
+WHERE id = $1;
 ```
 
 ### Q7. Les défis d'un objectif
@@ -95,11 +100,18 @@ WHERE goal_id = $1
 ORDER_BY points DESC;
 ```
 
-> Erreurs :
+> Erreurs : table challenges / virgule après title / ORDER BY et pas ORDER_BY / si on veut aussi rajouter goal_id on peut
 >
 > Requête corrigée :
 ```sql
-
+SELECT id, 
+      title,
+      difficulty, 
+      points
+FROM challenges
+WHERE goal_id = $1
+ORDER BY points DESC;
+    
 ```
 
 ### Q8. La progression
@@ -115,7 +127,11 @@ RETURNING *;
 >
 > Requête corrigée :
 ```sql
-
+UPDATE user_goals
+SET progress_percent = LEAST(progress_percent + 10, 100)
+WHERE user_id = $1 AND goal_id = $2
+AND is_active = true
+RETURNING *;
 ```
 
 ---
@@ -128,7 +144,14 @@ RETURNING *;
 
 > Réponse :
 ```sql
-
+SELECT 
+  b.code,
+  b.label,
+  ub.unlocked_at AS "unlockedAt"
+FROM user_badges ub
+JOIN badges b ON ub.badge_id = b.id
+WHERE ub.user_id = $1
+ORDER BY ub.unlocked_at DESC
 ```
 
 ### Q10. Mes points (`GET /me/points`)
@@ -144,7 +167,11 @@ Indice : il existe une fonction SQL qui renvoie la **première valeur non nulle*
 
 > Réponse :
 ```sql
-
+SELECT  COALESCE(SUM(c.points),0)::int AS "totalPoints"
+FROM challenges_actions ca
+JOIN challenges c ON ca.challenges_action = c.id
+WHERE ca.user_id = $1
+    AND ca.status = 'validated';
 ```
 
 ### Q11. Nombre d'actions par objectif
@@ -155,7 +182,15 @@ Indice : il faut passer par `challenge_actions` → `challenges` → `goals`, et
 
 > Réponse :
 ```sql
-
+SELECT
+    g.slug,
+    COUNT(*)::int AS count
+FROM challenge_actions ca
+JOIN challenges c ON ca.challenge_id = c.id
+JOIN goals g ON c.goal_id = g.id
+WHERE ca.user_id = $1
+AND ca.status = 'validated'
+GROUP BY g.id, g.slug;
 ```
 
 ### Q12. (QCU) Dans la Q11, tu as un `COUNT(...)` et un `g.slug` dans le `SELECT`. Que faut-il ajouter pour que PostgreSQL accepte la requête ?
