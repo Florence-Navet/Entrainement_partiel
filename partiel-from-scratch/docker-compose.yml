@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: ecoda_partiel_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ecoda
+      POSTGRES_USER: ecoda_user
+      POSTGRES_PASSWORD: changeme_dev_only
+    ports:
+      - "5432:5432"
+    volumes:
+      - ecoda_partiel_pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecoda_user -d ecoda"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: ecoda_partiel_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@example.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  ecoda_partiel_pgdata:
