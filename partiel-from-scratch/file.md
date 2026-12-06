@@ -340,3 +340,76 @@ qui corrigera aussi le 500 en HTML quand la base est arretee), puis etape 10 (Su
 Question a savoir expliquer : "pourquoi `this` se perd ?" Reponse : quand on passe
 `controller.findAll` sans les parentheses, la methode est separee de son objet et `this`
 n'existe plus ; les fonctions fleches gardent le `this` de la classe.
+
+24. etape 9 : les deux gestionnaires de fin, a la FIN de `app.ts` (apres toutes les routes)
+
+```ts
+import express, { Request, Response, NextFunction } from "express";
+
+app.use((req: Request, res: Response) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  console.error(err);
+  res.status(500).json({ error: "Internal server error" });
+});
+```
+
+- 404 attrape-tout : Express teste les routes dans l'ordre ; si aucune ne correspond, la
+  demande arrive en bas. Il doit etre APRES les routes, sinon il attrape tout.
+- gestionnaire d'erreurs : Express le reconnait a ses 4 PARAMETRES (`err, req, res, next`).
+  Avec 3 parametres ce serait un autre type de fonction, ignore pour les erreurs.
+- `console.error(err)` : le detail reste dans le terminal du serveur ; au client on ne donne
+  qu'un message generique (pas de chemin de disque, pas d'adresse de base).
+- Express 5 (version du projet) transmet tout seul au gestionnaire les erreurs des fonctions
+  `async` : pas de try/catch ni de `next(error)` dans les controllers.
+- Piege : la casse du message (`"Not found"` et non `"Not Found"`), un test peut comparer
+  le texte exact.
+
+Test base arretee (2 terminaux : serveur dans `api/`, commandes dans `partiel-from-scratch/`) :
+
+```bash
+docker compose stop db
+curl -i http://localhost:3000/challenges        # 500 {"error":"Internal server error"}
+docker compose start db
+```
+
+- Avant (etape 7) : page HTML avec le chemin du disque. Maintenant : JSON propre.
+- `/challenges/abc` repond 400 meme base coupee (l'id est refuse avant d'appeler le service) ;
+  `/nimportequoi` repond 404.
+- Erreur de manip : ne pas coller la reponse de curl dans le terminal (il l'execute comme
+  des commandes : "command not found").
+
+25. etape 10 : premier test automatique, `api/tests/challenges.test.ts`
+
+```ts
+import { describe, it, expect } from "vitest";
+import request from "supertest";
+import app from "../src/app";
+
+describe("API", () => {
+  it("GET /challenges/abc renvoie 400", async () => {
+    const response = await request(app).get("/challenges/abc");
+    expect(response.status).toBe(400);
+  });
+
+  it("GET /route-inconnue renvoie 404", async () => {
+    const response = await request(app).get("/route-inconnue");
+    expect(response.status).toBe(404);
+  });
+});
+```
+
+- Vitest lance les tests, Supertest appelle l'`app` en memoire (sans demarrer le serveur) :
+  c'est pour ca que `app.ts` et `server.ts` sont separes (les tests importent seulement `app`).
+- Le fichier doit finir par `.test.ts`, sinon : "No test files found".
+- `npm test` se lance dans `api/` (sinon "Missing script: test").
+- Lire un test rouge : "expected 404 to be 418" = recu 404, attendu 418 (l'attente est fausse).
+- Resultat : `2 passed (2)`.
+
+Question du kata : pourquoi ces 2 tests passent meme si la base est arretee ?
+Reponse : aucun n'atteint la base. `/challenges/abc` est refuse par le controller (400) avant
+l'appel au service, et `/route-inconnue` est attrape par le 404 attrape-tout.
+
+Kata de base termine (etapes 0 a 10). Reste : "Je sais l'expliquer ?" (5 questions a voix haute).
