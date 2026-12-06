@@ -221,3 +221,122 @@ docker compose stop db
 curl -i http://localhost:3000/health   # erreur attendue
 docker compose start db
 ```
+
+17. test base arretee (fait) : `/health` repond `500` en HTML avec le chemin du disque
+    et l'adresse de la base. Defaut a corriger a l'etape 9 (gestionnaire d'erreurs : JSON propre).
+
+## Les couches (MVC) : a savoir expliquer
+
+```
+   Toi (curl, navigateur)
+          |   ^
+          v   |
+   +------------------+
+   |   ROUTE          |   "/challenges" va vers le controller
+   +------------------+
+   |   CONTROLLER     |   parle HTTP (req, res, codes 200/400/404)
+   +------------------+
+   |   SERVICE        |   regles du metier
+   +------------------+
+   |   REPOSITORY     |   parle SQL ($1)
+   +------------------+
+          |   ^
+          v   |
+      Base de donnees
+```
+
+- La demande DESCEND : route, controller, service, repository, base.
+- La reponse REMONTE par `return` : chaque couche rend son resultat a celle qui l'a appelee.
+- Chacun se sert seulement de ce qu'il IMPORTE (le repository importe `pg`, le service
+  importe le repository, le controller importe le service). Une couche ne connait jamais
+  celle du dessus.
+- A retenir : le repository parle a la base, le service decide, le controller parle HTTP.
+
+18. repository : `src/repositories/challenge.repository.ts`
+
+- classe `ChallengeRepository`, recoit le `Pool` dans le constructeur (`private pool: Pool`).
+- `findAll()` : SELECT avec alias `goal_id AS "goalId"` (guillemets doubles obligatoires,
+  sinon Postgres met en minuscules). Backticks pour ecrire le SQL sur plusieurs lignes.
+- `findById(id)` : `WHERE id = $1` + `[id]` (jamais de concatenation : injection SQL).
+  `return result.rows[0] ?? null` : null si le defi n'existe pas.
+
+19. service : `src/services/challenge.service.ts`
+
+- classe `ChallengeService`, recoit le `ChallengeRepository` dans le constructeur.
+- `findAll()` et `findById(id)` appellent le repository et renvoient le resultat.
+- Pas de `req` ni `res` ici : le service ne connait pas HTTP.
+- Piege : une faute de casse (`findall` au lieu de `findAll`) compile, mais ce sont deux noms
+  differents.
+
+A faire ensuite : controller (fleches pour garder `this`), routes, branchement dans `app.ts`.
+
+20. controller : `src/controllers/challenge.controller.ts`
+
+- classe `ChallengeController`, recoit le `ChallengeService` dans le constructeur.
+- imports : `Request` et `Response` depuis `"express"` (sans eux : erreur TS7006
+  "implicitly has an any type").
+- methodes ecrites en FONCTIONS FLECHEES (`findAll = async (req: Request, res: Response) => {}`)
+  pour que `this` ne se perde pas quand on les passe a `router.get(...)`.
+- `findAll` : `await this.challengeService.findAll()` puis `res.status(200).json(...)`.
+- `findById`, dans cet ordre :
+  1. `const id = Number(req.params.id)` (`req.params.id` est du TEXTE)
+  2. `if (!Number.isInteger(id) || id <= 0)` : 400 + `return`
+  3. appeler le service UNE seule fois
+  4. `if (challenge === null)` : 404 + `return`
+  5. sinon 200 avec le defi
+- Pieges rencontres :
+  - appeler le service AVANT de valider l'id : `abc` arrive jusqu'a la base (500 au lieu de 400) ;
+  - `Number.isNaN(id)` laisse passer `1.5` : utiliser `!Number.isInteger(id)` ;
+  - oublier le `return` apres une reponse d'erreur : le code continue et repond deux fois.
+
+21. routes : `src/routes/challenge.routes.ts`
+
+```ts
+export function createChallengeRouter(controller: ChallengeController) {
+  const router = Router();
+  router.get("/", controller.findAll);
+  router.get("/:id", controller.findById);
+  return router;
+}
+```
+
+- le routeur recoit le controller (on le lui donne, on ne le fabrique pas ici).
+- chemins `"/"` et `"/:id"` : le prefixe `/challenges` est ajoute dans `app.ts`.
+- `:id` : le deux-points = partie variable de l'URL (lue avec `req.params.id`).
+- pas de `.bind` : les methodes fleches gardent `this`.
+
+22. branchement dans `app.ts` : fabriquer les objets DANS L'ORDRE
+
+```ts
+const challengeRepository = new ChallengeRepository(pool);
+const challengeService = new ChallengeService(challengeRepository);
+const challengeController = new ChallengeController(challengeService);
+
+app.use(express.json());
+app.use("/challenges", createChallengeRouter(challengeController));
+```
+
+- ordre : pool, repository, service, controller, router (chacun a besoin du precedent).
+- `new` fabrique un vrai objet a partir de la classe.
+- Pieges rencontres : `"challenge"` ou `"challenges"` sans `/` devant = toutes les routes
+  repondent 404. Aussi : `express.json()` laissee en commentaire par erreur.
+
+23. tests (le serveur tourne dans `api/` avec `npm run dev`)
+
+```bash
+curl -i http://localhost:3000/challenges        # 200 + liste des 6 defis
+curl -i http://localhost:3000/challenges/1      # 200 + le defi 1
+curl -i http://localhost:3000/challenges/abc    # 400 {"message":"Invalid ID"}
+curl -i http://localhost:3000/challenges/1.5    # 400
+curl -i http://localhost:3000/challenges/-5     # 400
+curl -i http://localhost:3000/challenges/999    # 404 {"message":"Challenge not found"}
+```
+
+- Le JSON contient `goalId` (camelCase) : l'alias SQL fonctionne.
+
+Etape 8 terminee. A faire : etape 9 (404 sur URL inconnue + gestionnaire d'erreurs en JSON,
+qui corrigera aussi le 500 en HTML quand la base est arretee), puis etape 10 (Supertest).
+
+Question a savoir expliquer : "pourquoi `this` se perd ?" Reponse : quand on passe
+`controller.findAll` sans les parentheses, la methode est separee de son objet et `this`
+n'existe plus ; les fonctions fleches gardent le `this` de la classe.
