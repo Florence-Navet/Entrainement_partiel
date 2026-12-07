@@ -1,0 +1,882 @@
+
+
+> Stack choisie : **Node.js + TypeScript + Express 5 + pg (SQL pur) + bcryptjs + JWT + Vitest**.
+> Tout le code ci-dessous est **testé et fonctionnel** : il tourne dans le dossier `exemple-api/` à côté de ce fichier.
+> Le jour J : copie-colle dans l'ordre, adapte uniquement les **noms de tables/colonnes** au schéma fourni.
+
+---
+
+## 0. Plan de bataille (ordre à suivre le jour J)
+
+| Étape | Temps | Quoi |
+|---|---|---|
+| 1 | 5 min | Lire le sujet, repérer les tables, les relations (clés étrangères) et les routes demandées |
+| 2 | 5 min | Lancer PostgreSQL (Docker), vérifier le schéma avec `\dt` et `\d table` |
+| 3 | 10 min | Init projet + install deps + `db.ts` + `/health` qui répond |
+| 4 | 15 min | Auth : register / login (bcrypt + JWT) + middleware |
+| 5 | 20 min | Models + Controllers + Routes CRUD de la ressource principale |
+| 6 | 10 min | Requêtes SQL avec JOIN / GROUP BY / COUNT / SUM demandées |
+| 7 | 10 min | Tests automatisés (Vitest + supertest) |
+| 8 | 5 min | Scripts Bash `backup.sh` / `restore.sh` |
+| 9 | 5 min | README court + vérification finale |
+
+**Règle d'or : un truc qui marche vite, puis on améliore.** Un `/health` + une route CRUD qui tournent valent plus qu'une archi parfaite qui ne démarre pas.
+
+---
+
+## 1. Docker : PostgreSQL 16 + pgAdmin
+
+### Avant de commencer : libérer les ports 5432 et 5050
+
+```bash
+docker ps                      # voir ce qui tourne
+docker compose down -v         # dans l'ancien dossier de test (supprime aussi les volumes)
+```
+
+### `docker-compose.yml`
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    container_name: exam_postgres
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: appdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql   # schéma fourni -> exécuté au 1er démarrage
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d appdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: exam_pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@admin.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+
+volumes:
+  pgdata:
+```
+
+> Si le partiel fournit son propre `docker-compose.yml`, **utilise le sien** et relève juste : user, password, db, port.
+
+### Commandes utiles
+
+```bash
+docker compose up -d                                    # démarrer
+docker compose logs -f postgres                         # logs
+docker exec -it exam_postgres psql -U app -d appdb      # ouvrir psql dans le conteneur
+docker compose down                                     # arrêter (garde les données)
+docker compose down -v                                  # arrêter + supprimer les données
+```
+
+### Charger un schéma fourni (fichier .sql) APRÈS le démarrage
+
+```bash
+docker exec -i exam_postgres psql -U app -d appdb < schema.sql
+```
+
+### Explorer le schéma dans psql
+
+```sql
+\dt              -- lister les tables
+\d products      -- colonnes, types, contraintes, clés étrangères d'une table
+\q               -- quitter
+```
+
+pgAdmin : http://localhost:5050 (admin@admin.com / admin). Ajouter un serveur → Host : `postgres`, port `5432`, user `app`, mdp `app`.
+
+---
+
+## 2. Initialiser le projet
+
+```bash
+mkdir mon-api && cd mon-api
+npm init -y
+npm install express pg bcryptjs jsonwebtoken dotenv
+npm install -D typescript tsx @types/node @types/express @types/pg @types/jsonwebtoken vitest supertest @types/supertest
+mkdir -p src/{config,models,controllers,routes,middlewares} tests scripts db backups
+```
+
+> ⚠️ Utilise **`bcryptjs`** (pur JS) et pas `bcrypt` (compilation native qui peut planter, et npm 12 bloque ses scripts d'install).
+> ⚠️ Si npm affiche « install scripts blocked » pour esbuild : `npm install-scripts approve esbuild` puis `npm rebuild esbuild`.
+
+### `package.json` → ajouter
+
+```json
+"type": "module",
+"scripts": {
+  "dev": "tsx watch src/server.ts",
+  "start": "tsx src/server.ts",
+  "test": "vitest run"
+}
+```
+
+### `tsconfig.json`
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist",
+    "rootDir": ".",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src", "tests"]
+}
+```
+
+> Avec `"module": "NodeNext"`, les imports internes finissent par **`.js`** même pour des fichiers `.ts` : `import { app } from "./app.js"`.
+
+### `.env`
+
+```env
+PORT=3000
+DATABASE_URL=postgres://app:app@localhost:5432/appdb
+JWT_SECRET=change-moi-en-exam
+JWT_EXPIRES_IN=2h
+```
+
+### `.gitignore`
+
+```
+node_modules
+dist
+.env
+backups/*.sql
+```
+
+### `vitest.config.ts`
+
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    fileParallelism: false,
+    testTimeout: 15000,
+    setupFiles: ["dotenv/config"],
+  },
+});
+```
+
+---
+
+## 3. Architecture MVC (POO)
+
+```
+src/
+├── config/db.ts                  # Pool pg + helper query()
+├── models/Product.model.ts       # classe : SQL uniquement
+├── models/User.model.ts
+├── controllers/ProductController.ts   # classe : req -> model -> res
+├── controllers/AuthController.ts
+├── routes/product.routes.ts      # Router Express : URL -> controller (+ middlewares)
+├── routes/auth.routes.ts
+├── middlewares/auth.middleware.ts     # JWT
+├── middlewares/error.middleware.ts    # HttpError + handler global
+├── app.ts                        # instance Express (sans listen -> testable)
+└── server.ts                     # listen
+tests/api.test.ts
+scripts/backup.sh, restore.sh
+```
+
+**Responsabilités** (à savoir expliquer à l'oral) :
+- **Model** : parle à la base. Pas de `req`/`res`.
+- **Controller** : lit la requête, valide, appelle le model, renvoie le JSON + bon code HTTP.
+- **Route** : associe URL + verbe HTTP à un controller, branche les middlewares.
+- **Middleware** : traitement transversal (auth, erreurs, logs).
+
+---
+
+## 4. Le code (copier-coller)
+
+### `src/config/db.ts`
+
+```ts
+import "dotenv/config";
+import { Pool } from "pg";
+
+export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+export async function query<T = any>(text: string, params: unknown[] = []): Promise<T[]> {
+  const result = await pool.query(text, params);
+  return result.rows as T[];
+}
+```
+
+### `src/middlewares/error.middleware.ts`
+
+```ts
+import type { Request, Response, NextFunction } from "express";
+
+export class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+// Express 5 : les erreurs des handlers async arrivent ici automatiquement (pas besoin de try/catch)
+export function errorHandler(err: any, _req: Request, res: Response, _next: NextFunction) {
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  if (err.code === "23505") return res.status(409).json({ error: "Doublon (contrainte UNIQUE)" });
+  if (err.code === "23503") return res.status(400).json({ error: "Clé étrangère invalide" });
+  if (err.code === "22P02") return res.status(400).json({ error: "Format de donnée invalide" });
+  console.error(err);
+  res.status(500).json({ error: "Erreur serveur" });
+}
+```
+
+### `src/middlewares/auth.middleware.ts`
+
+```ts
+import type { Request, Response, NextFunction } from "express";
+import jwt from "jsonwebtoken";
+
+export interface JwtPayload { id: number; email: string; role: string; }
+
+declare global {
+  namespace Express {
+    interface Request { user?: JwtPayload; }
+  }
+}
+
+export function authenticate(req: Request, res: Response, next: NextFunction) {
+  const header = req.headers.authorization; // "Bearer xxx"
+  if (!header || !header.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Token manquant" });
+  }
+  try {
+    req.user = jwt.verify(header.slice(7), process.env.JWT_SECRET as string) as JwtPayload;
+    next();
+  } catch {
+    return res.status(401).json({ error: "Token invalide ou expiré" });
+  }
+}
+
+export function authorize(...roles: string[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user || !roles.includes(req.user.role)) {
+      return res.status(403).json({ error: "Accès interdit" });
+    }
+    next();
+  };
+}
+```
+
+### `src/models/User.model.ts`
+
+```ts
+import { query } from "../config/db.js";
+
+export interface User {
+  id: number; email: string; password_hash: string; role: string; created_at: Date;
+}
+
+export class UserModel {
+  static async findByEmail(email: string): Promise<User | undefined> {
+    return (await query<User>("SELECT * FROM users WHERE email = $1", [email]))[0];
+  }
+
+  static async create(email: string, passwordHash: string, role = "user"): Promise<User> {
+    return (await query<User>(
+      `INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3) RETURNING *`,
+      [email, passwordHash, role]
+    ))[0];
+  }
+}
+```
+
+### `src/controllers/AuthController.ts`
+
+```ts
+import type { Request, Response } from "express";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { UserModel } from "../models/User.model.js";
+import { HttpError } from "../middlewares/error.middleware.js";
+
+export class AuthController {
+  static async register(req: Request, res: Response) {
+    const { email, password } = req.body ?? {};
+    if (!email || !password || password.length < 6) {
+      throw new HttpError(400, "email et password (6 caractères min) requis");
+    }
+    if (await UserModel.findByEmail(email)) throw new HttpError(409, "Email déjà utilisé");
+
+    const hash = await bcrypt.hash(password, 10);          // 10 = coût (salt rounds)
+    const user = await UserModel.create(email, hash);
+    res.status(201).json({ id: user.id, email: user.email, role: user.role }); // jamais le hash !
+  }
+
+  static async login(req: Request, res: Response) {
+    const { email, password } = req.body ?? {};
+    if (!email || !password) throw new HttpError(400, "email et password requis");
+
+    const user = await UserModel.findByEmail(email);
+    if (!user) throw new HttpError(401, "Identifiants invalides");
+
+    const ok = await bcrypt.compare(password, user.password_hash);
+    if (!ok) throw new HttpError(401, "Identifiants invalides");
+
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role },   // payload (PAS de mot de passe)
+      process.env.JWT_SECRET as string,
+      { expiresIn: (process.env.JWT_EXPIRES_IN ?? "2h") as any }
+    );
+    res.json({ token });
+  }
+
+  static async me(req: Request, res: Response) {
+    res.json(req.user);
+  }
+}
+```
+
+### `src/models/Product.model.ts` (à adapter au schéma fourni)
+
+```ts
+import { query } from "../config/db.js";
+
+export interface Product {
+  id: number; name: string; price: string; stock: number; category_id: number | null; created_at: Date;
+}
+export interface ProductWithCategory extends Product { category_name: string | null; }
+
+export class ProductModel {
+  // JOIN
+  static async findAll(): Promise<ProductWithCategory[]> {
+    return query(`
+      SELECT p.*, c.name AS category_name
+      FROM products p
+      LEFT JOIN categories c ON c.id = p.category_id
+      ORDER BY p.id
+    `);
+  }
+
+  static async findById(id: number): Promise<ProductWithCategory | undefined> {
+    return (await query(
+      `SELECT p.*, c.name AS category_name
+       FROM products p LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.id = $1`, [id]
+    ))[0];
+  }
+
+  static async create(d: { name: string; price: number; stock?: number; category_id?: number | null }): Promise<Product> {
+    return (await query(
+      `INSERT INTO products (name, price, stock, category_id) VALUES ($1, $2, $3, $4) RETURNING *`,
+      [d.name, d.price, d.stock ?? 0, d.category_id ?? null]
+    ))[0];
+  }
+
+  // COALESCE : ne modifie que les champs envoyés (PATCH-like)
+  static async update(id: number, d: { name?: string; price?: number; stock?: number; category_id?: number | null }): Promise<Product | undefined> {
+    return (await query(
+      `UPDATE products
+       SET name = COALESCE($2, name), price = COALESCE($3, price),
+           stock = COALESCE($4, stock), category_id = COALESCE($5, category_id)
+       WHERE id = $1 RETURNING *`,
+      [id, d.name ?? null, d.price ?? null, d.stock ?? null, d.category_id ?? null]
+    ))[0];
+  }
+
+  static async delete(id: number): Promise<boolean> {
+    return (await query("DELETE FROM products WHERE id = $1 RETURNING id", [id])).length > 0;
+  }
+
+  // GROUP BY + COUNT + SUM + AVG
+  static async statsByCategory() {
+    return query(`
+      SELECT c.name AS category,
+             COUNT(p.id)::int AS nb_products,
+             COALESCE(SUM(p.stock), 0)::int AS total_stock,
+             ROUND(AVG(p.price), 2) AS avg_price,
+             COALESCE(SUM(p.price * p.stock), 0) AS stock_value
+      FROM categories c
+      LEFT JOIN products p ON p.category_id = c.id
+      GROUP BY c.id, c.name
+      ORDER BY stock_value DESC
+    `);
+  }
+}
+```
+
+### `src/controllers/ProductController.ts`
+
+```ts
+import type { Request, Response } from "express";
+import { ProductModel } from "../models/Product.model.js";
+import { HttpError } from "../middlewares/error.middleware.js";
+
+export class ProductController {
+  static async index(_req: Request, res: Response) {
+    res.json(await ProductModel.findAll());
+  }
+
+  static async show(req: Request, res: Response) {
+    const id = Number(req.params.id);
+    if (Number.isNaN(id)) throw new HttpError(400, "id invalide");
+    const product = await ProductModel.findById(id);
+    if (!product) throw new HttpError(404, "Produit introuvable");
+    res.json(product);
+  }
+
+  static async store(req: Request, res: Response) {
+    const { name, price, stock, category_id } = req.body ?? {};
+    if (!name || typeof price !== "number" || price < 0) {
+      throw new HttpError(400, "name (string) et price (number >= 0) requis");
+    }
+    res.status(201).json(await ProductModel.create({ name, price, stock, category_id }));
+  }
+
+  static async update(req: Request, res: Response) {
+    const product = await ProductModel.update(Number(req.params.id), req.body ?? {});
+    if (!product) throw new HttpError(404, "Produit introuvable");
+    res.json(product);
+  }
+
+  static async destroy(req: Request, res: Response) {
+    const deleted = await ProductModel.delete(Number(req.params.id));
+    if (!deleted) throw new HttpError(404, "Produit introuvable");
+    res.status(204).send();
+  }
+
+  static async stats(_req: Request, res: Response) {
+    res.json(await ProductModel.statsByCategory());
+  }
+}
+```
+
+### `src/routes/auth.routes.ts`
+
+```ts
+import { Router } from "express";
+import { AuthController } from "../controllers/AuthController.js";
+import { authenticate } from "../middlewares/auth.middleware.js";
+
+const router = Router();
+router.post("/register", AuthController.register);
+router.post("/login", AuthController.login);
+router.get("/me", authenticate, AuthController.me);
+export default router;
+```
+
+### `src/routes/product.routes.ts`
+
+```ts
+import { Router } from "express";
+import { ProductController } from "../controllers/ProductController.js";
+import { authenticate, authorize } from "../middlewares/auth.middleware.js";
+
+const router = Router();
+router.get("/", ProductController.index);
+router.get("/stats", ProductController.stats);          // ⚠️ AVANT /:id sinon "stats" est pris pour un id
+router.get("/:id", ProductController.show);
+router.post("/", authenticate, ProductController.store);
+router.put("/:id", authenticate, ProductController.update);
+router.delete("/:id", authenticate, authorize("admin"), ProductController.destroy);
+export default router;
+```
+
+### `src/app.ts`
+
+```ts
+import express from "express";
+import authRoutes from "./routes/auth.routes.js";
+import productRoutes from "./routes/product.routes.js";
+import { errorHandler } from "./middlewares/error.middleware.js";
+
+export const app = express();
+app.use(express.json());
+
+app.get("/health", (_req, res) => res.json({ status: "ok" }));
+app.use("/auth", authRoutes);
+app.use("/products", productRoutes);
+
+app.use((_req, res) => res.status(404).json({ error: "Route introuvable" }));
+app.use(errorHandler); // toujours en dernier
+```
+
+### `src/server.ts`
+
+```ts
+import "dotenv/config";
+import { app } from "./app.js";
+
+const PORT = Number(process.env.PORT ?? 3000);
+app.listen(PORT, () => console.log(`API démarrée sur http://localhost:${PORT}`));
+```
+
+### Lancer
+
+```bash
+npm run dev
+curl localhost:3000/health
+```
+
+---
+
+## 5. Tests automatisés — `tests/api.test.ts`
+
+```ts
+import { describe, it, expect, afterAll } from "vitest";
+import request from "supertest";
+import { app } from "../src/app.js";
+import { pool } from "../src/config/db.js";
+
+const email = `test_${Date.now()}@mail.com`;
+const password = "secret123";
+let token = "";
+let createdId = 0;
+
+afterAll(async () => {
+  await pool.query("DELETE FROM products WHERE name = 'Produit test'");
+  await pool.query("DELETE FROM users WHERE email = $1", [email]);
+  await pool.end();
+});
+
+describe("Auth", () => {
+  it("register -> 201", async () => {
+    const res = await request(app).post("/auth/register").send({ email, password });
+    expect(res.status).toBe(201);
+  });
+
+  it("login -> 200 + token", async () => {
+    const res = await request(app).post("/auth/login").send({ email, password });
+    expect(res.status).toBe(200);
+    token = res.body.token;
+  });
+
+  it("login mauvais mdp -> 401", async () => {
+    const res = await request(app).post("/auth/login").send({ email, password: "faux" });
+    expect(res.status).toBe(401);
+  });
+
+  it("GET /auth/me sans token -> 401", async () => {
+    expect((await request(app).get("/auth/me")).status).toBe(401);
+  });
+});
+
+describe("Products", () => {
+  it("GET /products -> 200 avec JOIN", async () => {
+    const res = await request(app).get("/products");
+    expect(res.status).toBe(200);
+    expect(res.body[0]).toHaveProperty("category_name");
+  });
+
+  it("POST /products sans token -> 401", async () => {
+    expect((await request(app).post("/products").send({ name: "X", price: 1 })).status).toBe(401);
+  });
+
+  it("POST /products avec token -> 201", async () => {
+    const res = await request(app).post("/products")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ name: "Produit test", price: 9.99, stock: 3, category_id: 1 });
+    expect(res.status).toBe(201);
+    createdId = res.body.id;
+  });
+
+  it("PUT /products/:id -> 200", async () => {
+    const res = await request(app).put(`/products/${createdId}`)
+      .set("Authorization", `Bearer ${token}`).send({ stock: 7 });
+    expect(res.body.stock).toBe(7);
+  });
+
+  it("GET /products/999999 -> 404", async () => {
+    expect((await request(app).get("/products/999999")).status).toBe(404);
+  });
+});
+```
+
+```bash
+npm test
+```
+
+> Les tests tapent sur la vraie base Docker (pas de mock) : plus simple, et c'est ce qu'on attend d'un partiel.
+> Le `afterAll` nettoie ce que les tests ont créé.
+
+---
+
+## 6. Scripts Bash : sauvegarde et restauration
+
+### `scripts/backup.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONTAINER="${CONTAINER:-exam_postgres}"
+DB_USER="${DB_USER:-app}"
+DB_NAME="${DB_NAME:-appdb}"
+BACKUP_DIR="$(dirname "$0")/../backups"
+mkdir -p "$BACKUP_DIR"
+
+FILE="$BACKUP_DIR/backup_$(date +%Y%m%d_%H%M%S).sql"
+
+echo "Sauvegarde de $DB_NAME -> $FILE"
+docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists > "$FILE"
+echo "OK ($(wc -c < "$FILE") octets)"
+```
+
+### `scripts/restore.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+  echo "Usage: $0 <fichier.sql>"
+  exit 1
+fi
+
+FILE="$1"
+CONTAINER="${CONTAINER:-exam_postgres}"
+DB_USER="${DB_USER:-app}"
+DB_NAME="${DB_NAME:-appdb}"
+
+[ -f "$FILE" ] || { echo "Fichier introuvable : $FILE"; exit 1; }
+
+echo "Restauration de $FILE dans $DB_NAME ..."
+docker exec -i "$CONTAINER" psql -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 < "$FILE"
+echo "OK"
+```
+
+### Utilisation
+
+```bash
+chmod +x scripts/*.sh
+./scripts/backup.sh
+./scripts/restore.sh backups/backup_20261207_101500.sql
+```
+
+### Si `pg_dump` / `psql` sont installés en local (sans Docker)
+
+```bash
+pg_dump -h localhost -U app -d appdb --clean --if-exists > backup.sql
+psql    -h localhost -U app -d appdb < backup.sql
+# mot de passe sans prompt :
+PGPASSWORD=app pg_dump -h localhost -U app -d appdb > backup.sql
+```
+
+> `--clean --if-exists` = le dump contient les `DROP TABLE IF EXISTS` → on peut restaurer sur une base déjà remplie.
+
+---
+
+## 7. Anti-sèche SQL
+
+```sql
+-- Paramètres : TOUJOURS $1, $2... (jamais de concaténation -> injection SQL)
+SELECT * FROM products WHERE id = $1;
+
+-- INNER JOIN : seulement les lignes qui ont une correspondance
+SELECT p.name, c.name AS category
+FROM products p
+JOIN categories c ON c.id = p.category_id;
+
+-- LEFT JOIN : garde toutes les lignes de gauche même sans correspondance
+SELECT c.name, p.name
+FROM categories c
+LEFT JOIN products p ON p.category_id = c.id;
+
+-- GROUP BY + agrégats
+SELECT c.name,
+       COUNT(p.id)            AS nb,          -- nombre de lignes
+       SUM(p.stock)           AS total_stock, -- somme
+       AVG(p.price)           AS prix_moyen,  -- moyenne
+       MIN(p.price), MAX(p.price)
+FROM categories c
+LEFT JOIN products p ON p.category_id = c.id
+GROUP BY c.id, c.name            -- toute colonne non agrégée du SELECT doit être dans le GROUP BY
+HAVING COUNT(p.id) > 1           -- filtre APRÈS agrégation (WHERE = avant)
+ORDER BY nb DESC
+LIMIT 10 OFFSET 0;               -- pagination
+
+-- Insert / Update / Delete avec RETURNING (récupère la ligne sans 2e requête)
+INSERT INTO products (name, price) VALUES ($1, $2) RETURNING *;
+UPDATE products SET price = $2 WHERE id = $1 RETURNING *;
+DELETE FROM products WHERE id = $1 RETURNING id;
+
+-- Casts utiles
+COUNT(*)::int            -- sinon pg renvoie une string ("5")
+ROUND(AVG(price), 2)
+COALESCE(SUM(x), 0)      -- SUM d'un ensemble vide = NULL -> 0
+
+-- Recherche
+WHERE name ILIKE '%' || $1 || '%'     -- insensible à la casse
+WHERE created_at >= NOW() - INTERVAL '7 days'
+
+-- Transaction (ex. commande + décrément de stock)
+BEGIN; ... COMMIT;  -- ou ROLLBACK;
+```
+
+### Transaction en pg (si demandé)
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await client.query("INSERT INTO orders (user_id) VALUES ($1)", [userId]);
+  await client.query("UPDATE products SET stock = stock - $1 WHERE id = $2", [qty, productId]);
+  await client.query("COMMIT");
+} catch (e) {
+  await client.query("ROLLBACK");
+  throw e;
+} finally {
+  client.release();
+}
+```
+
+### Pièges pg
+- `NUMERIC`/`DECIMAL` et `BIGINT`/`COUNT` arrivent en **string** → caster `::int` / `::float` ou `Number()`.
+- Les paramètres sont `$1`, pas `?`.
+- Erreur `23505` = UNIQUE violée, `23503` = FK violée, `22P02` = mauvais type (ex. `"abc"` dans un int).
+
+---
+
+## 8. Anti-sèche Auth (à savoir expliquer)
+
+| Notion | Résumé |
+|---|---|
+| **bcrypt** | Hash **lent** et **salé** du mot de passe. `hash(mdp, 10)` à l'inscription, `compare(mdp, hash)` au login. On ne stocke **jamais** le mot de passe en clair, et on ne peut pas "déchiffrer" un hash. |
+| **Salt rounds** | 10 = 2^10 itérations. Plus c'est haut, plus c'est lent (protège contre le brute-force). |
+| **JWT** | `header.payload.signature` encodé base64. Signé avec `JWT_SECRET` (HS256). Le serveur **ne stocke rien** : il vérifie la signature. |
+| **Payload** | Infos publiques (id, email, role) + `iat`, `exp`. **Jamais** de mot de passe dedans (c'est lisible par tous, juste pas modifiable). |
+| **Envoi** | Header `Authorization: Bearer <token>` |
+| **401 vs 403** | 401 = pas/mauvais token (qui es-tu ?). 403 = token OK mais pas le droit (rôle). |
+
+Décoder un token pour vérifier : https://jwt.io
+
+---
+
+## 9. Codes HTTP à utiliser
+
+| Code | Quand |
+|---|---|
+| 200 | OK (GET, PUT) |
+| 201 | Créé (POST) |
+| 204 | Supprimé, pas de body (DELETE) |
+| 400 | Données invalides |
+| 401 | Non authentifié |
+| 403 | Authentifié mais interdit |
+| 404 | Ressource introuvable |
+| 409 | Conflit (email déjà pris) |
+| 500 | Bug serveur |
+
+---
+
+## 10. Tester à la main (curl)
+
+```bash
+curl localhost:3000/health
+
+curl -X POST localhost:3000/auth/register -H "Content-Type: application/json" \
+  -d '{"email":"a@a.com","password":"secret123"}'
+
+curl -X POST localhost:3000/auth/login -H "Content-Type: application/json" \
+  -d '{"email":"a@a.com","password":"secret123"}'
+# -> copier le token
+
+curl localhost:3000/products
+curl localhost:3000/products/stats
+
+curl -X POST localhost:3000/products -H "Content-Type: application/json" \
+  -H "Authorization: Bearer LE_TOKEN" \
+  -d '{"name":"Tapis","price":39.5,"stock":2,"category_id":3}'
+
+curl -X PUT localhost:3000/products/1 -H "Content-Type: application/json" \
+  -H "Authorization: Bearer LE_TOKEN" -d '{"stock":99}'
+
+curl -X DELETE localhost:3000/products/1 -H "Authorization: Bearer LE_TOKEN"
+```
+
+> Dans PowerShell, `curl` est un alias de `Invoke-WebRequest` : utilise **Git Bash** ou tape `curl.exe`.
+
+### Créer un admin rapidement (en SQL, après un register)
+
+```sql
+UPDATE users SET role = 'admin' WHERE email = 'a@a.com';
+```
+
+---
+
+## 11. Erreurs fréquentes et solutions
+
+| Symptôme | Cause / Solution |
+|---|---|
+| `ECONNREFUSED 5432` | Postgres pas démarré → `docker compose up -d`, attendre 5 s |
+| `password authentication failed` | Mauvais user/mdp dans `DATABASE_URL` |
+| `relation "xxx" does not exist` | Schéma pas chargé → `docker exec -i exam_postgres psql -U app -d appdb < schema.sql` ; ou mauvaise base |
+| `port is already allocated` | `docker ps`, puis `docker compose down -v` dans l'autre projet, ou `docker stop <id>` |
+| `Cannot find module './app'` | Oublié le `.js` dans l'import (`./app.js`) |
+| `req.body` undefined | Oublié `app.use(express.json())` ou le header `Content-Type: application/json` |
+| `/products/stats` renvoie 400/404 | Route `/:id` déclarée avant `/stats` |
+| `jwt malformed` | Header envoyé sans `Bearer ` ou token vide |
+| COUNT renvoie `"3"` | Normal avec pg → `COUNT(*)::int` |
+| Tests qui se marchent dessus | `fileParallelism: false` dans `vitest.config.ts` |
+| npm « install scripts blocked » | `npm install-scripts approve esbuild && npm rebuild esbuild` |
+| bcrypt ne compile pas | Utiliser `bcryptjs` |
+
+---
+
+## 12. README minimal à rendre
+
+```markdown
+# Mon API
+
+## Lancer
+docker compose up -d
+npm install
+cp .env.example .env
+npm run dev
+
+## Tester
+npm test
+
+## Routes
+POST /auth/register  { email, password }
+POST /auth/login     { email, password } -> { token }
+GET  /auth/me        (Bearer)
+GET  /products
+GET  /products/stats
+GET  /products/:id
+POST /products       (Bearer)
+PUT  /products/:id   (Bearer)
+DELETE /products/:id (Bearer, admin)
+
+## Sauvegarde
+./scripts/backup.sh
+./scripts/restore.sh backups/<fichier>.sql
+```
+
+---
+
+## 13. Checklist finale avant de rendre
+
+- [ ] `docker compose up -d` → `npm run dev` → `/health` répond
+- [ ] Register + login renvoient 201 / 200 + token
+- [ ] Une route protégée renvoie 401 sans token et 200/201 avec
+- [ ] Au moins une requête avec **JOIN** et une avec **GROUP BY + COUNT/SUM**
+- [ ] CRUD complet sur la ressource principale, codes HTTP corrects
+- [ ] `npm test` vert
+- [ ] `backup.sh` produit un `.sql`, `restore.sh` le recharge
+- [ ] `.env` dans `.gitignore`, fichier `.env.example` fourni
+- [ ] README avec les commandes
+- [ ] Code organisé en `models/ controllers/ routes/ middlewares/` avec des **classes**
+
