@@ -307,10 +307,30 @@ _À compléter._
 Réponds à voix haute, comme si le surveillant te le demandait :
 
 1. À quoi sert chaque couche : repository, service, contrôleur, route ?
+
+   **Réponse :** la demande descend (route → contrôleur → service → repository → base) et la réponse remonte par `return`.
+   - **Route** : associe une URL et une méthode HTTP à une méthode du contrôleur (`GET /challenges/:id`).
+   - **Contrôleur** : parle HTTP. Il lit `req`, valide l'id, choisit le code (200, 400, 404) et répond avec `res`.
+   - **Service** : les règles du métier. Il ne connaît ni `req` ni `res`.
+   - **Repository** : parle SQL. C'est le seul endroit où il y a des requêtes.
+   - Chaque couche ne connaît que celle du dessous : « connaître » = avoir un `import`. Le repository importe `pg`, le service importe le repository, le contrôleur importe le service.
+   - Le **model** (`Challenge`) n'est pas une couche de la chaîne : c'est un type que les autres importent pour savoir à quoi ressemble un défi.
+
 2. Pourquoi `$1` et pas une concaténation dans le SQL ?
+
+   **Réponse :** pour éviter l'injection SQL. Avec `WHERE id = $1` et `[id]`, `pg` envoie la requête et la valeur séparément : la valeur reste une donnée, jamais du SQL. Si je concatène `"... WHERE id = " + id`, quelqu'un peut écrire du SQL à la place de l'id (`1; DROP TABLE challenges`) et il sera exécuté.
+
 3. Pourquoi `app.ts` et `server.ts` sont séparés ?
+
+   **Réponse :** `app.ts` construit l'application et l'exporte, sans `listen`. `server.ts` importe `app` et ouvre le port. Les tests (Supertest) importent seulement `app` et l'appellent en mémoire : pas de port ouvert, pas de conflit si le serveur tourne déjà, et c'est plus rapide.
+
 4. Pourquoi le `this` se perd, et comment tu l'as réglé ?
+
+   **Réponse :** quand j'écris `router.get("/", controller.findAll)`, je passe la méthode **sans les parenthèses** : elle est détachée de son objet, donc `this` n'existe plus et `this.challengeService` donne `Cannot read properties of undefined`. Je l'ai réglé en écrivant les méthodes du contrôleur en **fonctions fléchées** (`findAll = async (req, res) => {}`), qui gardent le `this` de la classe. L'autre solution est `.bind(controller)`.
+
 5. Qu'est-ce qui empêche `.env` d'arriver sur GitHub ?
+
+   **Réponse :** le fichier `api/.gitignore`, qui contient `.env` : Git ignore ce fichier, il n'apparaît même pas dans `git status`. Je commite à la place `.env.example`, qui a les mêmes noms de variables mais des valeurs bidon, pour montrer quels réglages sont nécessaires sans donner les vrais secrets. Vérification : `git status --short -uall` ne doit jamais montrer `.env`.
 
 ---
 
