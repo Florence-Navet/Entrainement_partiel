@@ -413,3 +413,40 @@ Reponse : aucun n'atteint la base. `/challenges/abc` est refuse par le controlle
 l'appel au service, et `/route-inconnue` est attrape par le 404 attrape-tout.
 
 Kata de base termine (etapes 0 a 10). Reste : "Je sais l'expliquer ?" (5 questions a voix haute).
+
+26. ajout d'une couche model : `src/models/challenge.model.ts`
+
+```ts
+export interface Challenge {
+  id: number;
+  goalId: number;
+  title: string;
+  difficulty: string;
+  points: number;
+}
+```
+
+- Le model DECRIT la forme d'une donnee (ici : a quoi ressemble un defi). Pas de logique, pas de SQL.
+- Il n'est pas dans la chaine de la requete (route, controller, service, repository, base) :
+  c'est un TYPE que les autres couches importent pour savoir ce qui circule.
+- Utilite : autocompletion (`challenge.title`), fautes de frappe reperees avant de lancer le code,
+  un seul endroit ou la forme d'un defi est ecrite.
+- Dans le repository : `import { Challenge } from "../models/challenge.model";` puis
+
+```ts
+async findAll(): Promise<Challenge[]> {
+  const result = await this.pool.query<Challenge>(`...`);
+}
+async findById(id: number): Promise<Challenge | null> { ... }
+```
+
+- `Promise<...>` : les methodes sont `async`, elles renvoient une promesse de ce type.
+- `<Challenge>` apres `pool.query` : dit a `pg` quelle forme ont les lignes de `result.rows`
+  (sans ca, `rows` est de type `any` et TypeScript ne verifie rien).
+- `Challenge | null` : `findById` renvoie un defi OU `null` (defi introuvable).
+- Les cles du type sont celles des ALIAS SQL (`goalId`, pas `goal_id`).
+- Piege : le type n'existe qu'a la compilation, il ne verifie rien a l'execution. Si le SQL change
+  et que le type n'est pas mis a jour, TypeScript ne le voit pas.
+- Le service et le controller n'ont pas besoin de changer : ils recuperent le type tout seuls.
+
+Verifier : `npx tsc --noEmit` ne doit pas signaler d'erreur dans `src/`.
